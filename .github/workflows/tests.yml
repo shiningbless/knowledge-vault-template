@@ -1,0 +1,22 @@
+name: Test vault
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -B -m unittest -v
+          export VAULT_ROOT="$RUNNER_TEMP/vault"
+          .venv/bin/python setup_vault.py --demo
+          ./memory edges 展示会 --at 2025-03-31
+          ./memory check

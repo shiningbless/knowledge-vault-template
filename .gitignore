@@ -1,0 +1,17 @@
+*
+!/.gitignore
+!/README.md
+!/OPERATIONS.md
+!/requirements*.txt
+!/memory
+!/*.py
+!/template/
+!/template/**
+!/.github/
+!/.github/workflows/
+!/.github/workflows/tests.yml
+**/.env*
+**/.DS_Store
+**/*.sqlite*
+**/.memory/
+**/__pycache__/
