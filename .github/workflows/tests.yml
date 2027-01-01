@@ -22,4 +22,7 @@ jobs:
           ./memory edges 展示会 --at 2025-03-31
           ./memory grep '用紙|発注'
           .venv/bin/python setup_vault.py --project 読書会
+          test ! -e "$VAULT_ROOT/.codex/hooks.json"
+          test ! -e "$VAULT_ROOT/.claude/settings.json"
+          test ! -e "$VAULT_ROOT/.agents/scripts/vault_rules.py"
           ./memory check
