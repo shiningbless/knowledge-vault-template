@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 from config import HERE, ROOT
+from install_hooks import install
 
 
 def create(target, source):
@@ -79,6 +80,7 @@ def main():
         subprocess.run(
             [sys.executable, "-EsB", str(HERE / "search.py"), "migrate"], check=True
         )
+        install(folder)
     print(folder)
 
 
