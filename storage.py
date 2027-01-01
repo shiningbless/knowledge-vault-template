@@ -1,4 +1,4 @@
-"""Versioned SQLite storage. Notes are authoritative, snapshots are disposable."""
+"""Canonical database and snapshot validation."""
 
 import os
 import sqlite3
@@ -6,8 +6,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-VERSION = 2
+VERSION = 3
 EXTRA = """
+create table if not exists revisions(
+ id integer primary key autoincrement,path text not null,raw blob,sha text,
+ created text not null default (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+ unique(path,id), check((raw is null)=(sha is null)));
+create index if not exists versions on revisions(path,sha);
+create table if not exists heads(path text primary key,id integer not null,
+ normalized text unique not null, foreign key(path,id) references revisions(path,id));
 create table if not exists meta(key text primary key, value text not null);
 create table if not exists runs(id integer primary key, finished text, changed int, removed int);
 create virtual table if not exists body using fts5(path unindexed, text, tokenize='trigram');
@@ -30,7 +37,16 @@ def check(db):
         count = db.execute(
             "select (select count(*) from docs)-(select count(*) from body)"
         ).fetchone()[0]
-        if missing or count:
+        broken = db.execute("""select count(*) from heads h join revisions r on h.id=r.id
+         left join docs d on h.path=d.path where d.digest is not r.sha""").fetchone()[0]
+        import hashlib
+
+        for raw, sha in db.execute(
+            "select raw,sha from revisions where raw is not null"
+        ):
+            if hashlib.sha256(raw).hexdigest() != sha:
+                raise ValueError("正本のハッシュ不一致")
+        if missing or count or broken:
             raise ValueError("全文索引の不一致")
     return {"integrity": "ok", "version": VERSION}
 
@@ -43,7 +59,7 @@ def connect_db(cache, schema):
         r[0] for r in db.execute("select name from sqlite_master where type='table'")
     }
     if version not in (0, VERSION) or (
-        names and not {"docs", "edges", "sections"} <= names
+        names and not {"heads", "revisions", "docs", "edges", "sections"} <= names
     ):
         db.close()
         raise ValueError("未対応のDB。別の保存先を指定してください")
@@ -103,6 +119,9 @@ def backup(db, directory):
 
 
 def restore(db, path, root, directory):
+    current = db.execute("pragma database_list").fetchone()[2]
+    if current and Path(path).resolve() == Path(current).resolve():
+        raise ValueError("正本自体は復元元に指定できません")
     src = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         if src.execute("pragma user_version").fetchone()[0] != VERSION:

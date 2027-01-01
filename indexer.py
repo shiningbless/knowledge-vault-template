@@ -1,4 +1,3 @@
-import hashlib
 import os
 import re
 from datetime import date
@@ -7,7 +6,7 @@ from pathlib import Path
 import yaml
 
 import storage
-from config import CACHE, GROUPS, ROOT
+from config import CACHE
 from relations import decision, metadata_edges
 
 SCHEMA = """
@@ -21,34 +20,6 @@ create table if not exists edges(path text references docs on delete cascade,
 create index if not exists relations on edges(relation,subject);
 create index if not exists sources on edges(path);
 """
-
-
-def files(root):
-    for group in GROUPS:
-        base = root / group
-        if base.is_symlink() or not base.is_dir():
-            raise ValueError(group)
-        for folder, dirs, names in base.walk(on_error=fail):
-            dirs[:] = [
-                d
-                for d in dirs
-                if not d.startswith(".")
-                and d not in ("資料", "テンプレート", "node_modules", "copilot")
-                and not (folder / d).is_symlink()
-            ]
-            for name in names:
-                p = folder / name
-                if (
-                    name.endswith(".md")
-                    and not name.startswith(".")
-                    and not p.is_symlink()
-                    and p.is_file()
-                ):
-                    yield str(p.relative_to(root)), p.read_bytes()
-
-
-def fail(error):
-    raise error
 
 
 def metadata(text):
@@ -241,34 +212,3 @@ def ingest(db, path, raw, digest):
 
 def connect(cache=CACHE):
     return storage.connect_db(cache, SCHEMA)
-
-
-def sync(db, root=ROOT, rebuild=False, semantic=False):
-    with db:
-        db.execute("begin immediate")
-        storage.bind(db, root)
-        if rebuild:
-            db.execute("delete from docs")
-        old = dict(db.execute("select path,digest from docs"))
-        changed = 0
-        for path, raw in files(root):
-            digest = hashlib.sha256(b"4" + raw).hexdigest()
-            if old.pop(path, None) == digest:
-                continue
-            try:
-                ingest(db, path, raw, digest)
-            except (ValueError, TypeError) as e:
-                raise ValueError(f"{path} の取り込み失敗: {e}") from e
-            changed += 1
-        db.executemany("delete from docs where path=?", [(p,) for p in old])
-        storage.log_run(db, changed, len(old))
-    if semantic:
-        from models import ensure
-
-        ensure()
-        import vectors
-
-        with db:
-            db.execute("begin immediate")
-            vectors.update(db)
-    return dict(changed=changed, removed=len(old))

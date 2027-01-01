@@ -1,12 +1,13 @@
 """Explicit installation of checksum-pinned local embeddings."""
 
 import hashlib
+import os
 import tempfile
 import urllib.request
 from functools import lru_cache
 from pathlib import Path
 
-MODEL = Path(__file__).resolve().parent / "model"
+MODEL = Path(os.environ.get("VAULT_MODEL", Path(__file__).resolve().parent / "model"))
 BASE = "https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/"
 FILES = {
     "tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",

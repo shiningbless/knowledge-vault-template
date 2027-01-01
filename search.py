@@ -1,4 +1,4 @@
-"""Query the local, rebuildable Markdown index."""
+"""SQLite vault with read-only Markdown projections."""
 
 import argparse
 import fcntl
@@ -9,10 +9,12 @@ from contextlib import closing, contextmanager
 from datetime import date
 
 import config
+import projection
 import queries
 import records
 import storage
-from indexer import connect, day, sync
+import vault
+from indexer import connect, day
 
 
 def edges(db, query="", relation="", at=None, scope="", verified=False, history=False):
@@ -74,35 +76,103 @@ def lock(exclusive):
         yield
 
 
-def execute(db, a):
-    backups = config.STATE / "backups"
-    if a.mode == "restore":
-        return storage.restore(db, a.query, config.ROOT, backups)
-    if a.mode == "check":
-        return storage.check(db)
-    changes = sync(
-        db, rebuild=a.mode == "rebuild", semantic=a.mode == "similar" or a.embed
-    )
-    if a.mode == "revision":
-        _, raw = records.inspect_note(db, config.ROOT, a.query)
-        return {"revision": records.version(raw)}
+def refresh(db, names=None):
+    try:
+        return projection.materialize(db, config.ROOT, config.STATE, names)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"DBの確定内容は保持されています。出力先を確認して sync を実行してください: {exc}"
+        ) from exc
+
+
+def edit(db, a):
+    if a.mode != "batch":
+        projection.target(config.ROOT, a.query)
     if a.mode in ("record", "close"):
-        return records.write(
-            db, config.ROOT, a.query, a.entry, a.revision, a.mode == "close"
+        changes = records.write(db, a.query, a.entry, a.revision, a.mode == "close")
+    elif a.mode == "batch":
+        data = json.load(sys.stdin)
+        if (
+            not isinstance(data, list)
+            or not data
+            or not all(
+                isinstance(v, dict)
+                and isinstance(v.get("path"), str)
+                and isinstance(v.get("content"), str)
+                and isinstance(v.get("revision"), (str, int))
+                for v in data
+            )
+        ):
+            raise ValueError("path, revision, content の配列を指定してください")
+        for item in data:
+            projection.target(config.ROOT, item["path"])
+        changes = vault.commit(
+            db, [(v["path"], v["content"].encode(), v["revision"]) for v in data]
         )
+    else:
+        raw = None if a.mode == "delete" else sys.stdin.buffer.read()
+        if raw == b"":
+            raise ValueError("入力が空です")
+        changes = vault.commit(db, [(a.query, raw, a.revision)])
+    result = {"changed": len(changes), "documents": changes}
+    if a.mode != "batch":
+        result["revision"] = vault.history(db, a.query)[0]["revision"]
+    return dict(result, **refresh(db, [r["path"] for r in changes]))
+
+
+def execute(db, a):
+    root = config.ROOT
+    backups = config.STATE / "backups"
+    if a.mode == "migrate":
+        count = vault.migrate(db, root)
+        snapshot = storage.backup(db, backups)
+        return dict(migrated=count, snapshot=snapshot, **refresh(db))
+    if a.mode == "restore":
+        if db.execute("select 1 from meta where key='root'").fetchone():
+            vault.bound(db, root)
+        return recover(db, a.query, backups)
+    vault.bound(db, root)
+    if a.mode in ("put", "delete", "batch", "record", "close"):
+        return edit(db, a)
+    if a.mode == "history":
+        return vault.history(db, a.query)
+    if a.mode in ("read", "revision"):
+        row = vault.get(db, a.query, a.revision)
+        result = {"revision": row["id"], "sha256": row["sha"]}
+        if a.mode == "read":
+            result["content"] = row["raw"].decode("utf-8")
+        return result
     if a.mode == "backup":
         return {"snapshot": storage.backup(db, backups)}
+    if a.mode == "check":
+        return storage.check(db)
+    if a.mode == "rebuild":
+        vault.rebuild(db)
+    if a.mode == "similar" or a.embed:
+        vault.embed(db)
     if a.mode in ("sync", "rebuild"):
-        return dict(changes, **storage.check(db))
-    with db:
-        db.execute("begin")
+        return dict(**refresh(db), **storage.check(db))
+    cache = {}
+    if a.mode == "grep":
+        cache = refresh(db)
+        rows = projection.grep(db, root, a.query, a.scope, a.limit, a.history)
+    else:
         rows = find(db, a)
-        return {
-            "件数": len(rows),
-            "表示": [
-                {k: r[k] for k in r.keys() if k != "vector"} for r in rows[: a.limit]
-            ],
-        }
+    return {
+        "件数": len(rows),
+        "表示": [{k: r[k] for k in r.keys() if k != "vector"} for r in rows[: a.limit]],
+        **cache,
+    }
+
+
+def recover(db, path, backups):
+    before = {r["path"]: r["sha"] for r in db.execute(vault.LIVE)}
+    result = storage.restore(db, path, config.ROOT, backups)
+    with db:
+        for name in before:
+            if not db.execute("select 1 from heads where path=?", (name,)).fetchone():
+                vault.insert(db, name, None)
+    return dict(result, **refresh(db))
 
 
 def parse():
@@ -110,6 +180,13 @@ def parse():
     p.add_argument(
         "mode",
         choices=[
+            "migrate",
+            "put",
+            "delete",
+            "batch",
+            "grep",
+            "history",
+            "read",
             "record",
             "close",
             "revision",
@@ -144,14 +221,19 @@ def parse():
         p.error("関係・確認状態の指定は edges で使えます")
     if a.at and a.mode not in ("edges", "related"):
         p.error("期間は edges と related で使えます")
-    if a.history and a.mode not in ("edges", "text", "similar"):
+    if a.history and a.mode not in ("edges", "text", "similar", "grep"):
         p.error("履歴は edges・text・similar で使えます")
     if a.limit is not None and a.limit < 1:
         p.error("件数は正の整数です")
-    if a.mode in ("text", "similar", "restore", "related") and not a.query.strip():
+    if (
+        a.mode in ("text", "similar", "restore", "related", "grep")
+        and not a.query.strip()
+    ):
         p.error("検索語または復元元が必要です")
     if a.mode in ("record", "close") and not (a.query and a.entry and a.revision):
         p.error("ノートの相対パス、--entry と --revision が必要です")
+    if a.mode in ("put", "delete") and not (a.query and a.revision):
+        p.error("パスと --revision が必要です")
     return a
 
 
@@ -165,8 +247,26 @@ def open_db():
 def main():
     a = parse()
     config.prepare()
+    if a.mode not in ("migrate", "restore") and not config.CACHE.is_file():
+        raise ValueError(
+            "正本がありません。初回は migrate、復旧には restore を使ってください"
+        )
     with (
-        lock(a.mode in ("restore", "rebuild", "similar", "record", "close") or a.embed),
+        lock(
+            a.mode
+            not in (
+                "stats",
+                "runs",
+                "read",
+                "revision",
+                "history",
+                "edges",
+                "text",
+                "related",
+                "audit",
+            )
+            or a.embed
+        ),
         closing(open_db()) as db,
     ):
         print(json.dumps(execute(db, a), ensure_ascii=False))

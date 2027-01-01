@@ -1,35 +1,11 @@
-"""Record dated evidence in a draft note, then refresh the disposable index."""
+"""Apply dated changes to a SQLite revision."""
 
-import hashlib
-import os
 import re
-import tempfile
 from datetime import date
-from pathlib import Path
 
-from indexer import extract, fact, metadata, sync
+from indexer import extract, fact, metadata
 from queries import audit
-
-
-def version(raw):
-    return hashlib.sha256(raw).hexdigest()
-
-
-def inspect_note(db, root, name):
-    row = db.execute("select digest from docs where path=?", (name,)).fetchone()
-    if not row:
-        raise ValueError("索引にある相対パスを指定してください")
-    path = root / name
-    if (
-        path.resolve() != root.resolve() / name
-        or path.is_symlink()
-        or path.stat().st_nlink != 1
-    ):
-        raise ValueError("リンクは編集できません")
-    raw = path.read_bytes()
-    if hashlib.sha256(b"4" + raw).hexdigest() != row[0]:
-        raise ValueError("同期後に変更されました")
-    return path, raw
+from vault import commit, get
 
 
 def amend(raw, entry, close):
@@ -69,49 +45,19 @@ def amend(raw, entry, close):
     return ("\n".join(header + [body])).encode()
 
 
-def write(db, root, name, entry, expected, close=False):
-    path, raw = inspect_note(db, root, name)
-    if version(raw) != expected:
-        raise ValueError("版が変わりました。原文を確認してください")
-    updated = amend(raw, entry, close)
-    if raw == updated:
-        return {"changed": False, "revision": expected}
-    # Validate through the same parser and conflict checks before replacing a file.
-    from indexer import ingest
-
+def write(db, name, entry, expected, close=False):
+    row = get(db, name)
+    updated = amend(row["raw"], entry, close)
     before = audit(db, "")
-    db.execute("savepoint preview")
-    try:
-        ingest(db, name, updated, "preview")
+
+    def verify():
         if len(audit(db, "")) > len(before):
             raise ValueError("有効期間の重複があります")
         if not db.execute(
-            "select 1 from edges where path=? and subject=? and relation=? and object=? and start=? and stop is ? and evidence='明記'",
+            """select 1 from edges where path=? and subject=? and relation=?
+            and object=? and start=? and stop is ? and evidence='明記'""",
             (name, *fact(entry)[:5]),
         ).fetchone():
             raise ValueError("記憶の行を読み取れません")
-    finally:
-        db.execute("rollback to preview")
-        db.execute("release preview")
-    replace(path, raw, updated)
-    try:
-        sync(db, root)
-    except Exception as error:
-        raise RuntimeError(
-            "原文の更新済み。索引は sync で再試行してください"
-        ) from error
-    return {"changed": True, "revision": version(updated)}
 
-
-def replace(path, raw, data):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        staged = Path(f.name)
-        try:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-            if path.read_bytes() != raw:
-                raise ValueError("編集中に原文が変更されました")
-            os.replace(staged, path)
-        finally:
-            staged.unlink(missing_ok=True)
+    return commit(db, [(name, updated, expected)], verify)

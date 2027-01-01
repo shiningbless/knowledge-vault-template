@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 import indexer
+import vault
 from search import edges
 
 
@@ -18,8 +19,10 @@ class TestMemory(unittest.TestCase):
         self.addCleanup(self.db.close)
 
     def update(self, body):
-        self.note.write_text(body)
-        return indexer.sync(self.db, self.root, semantic=False)
+        name = str(self.note.relative_to(self.root))
+        prior = vault.history(self.db, name)
+        rev = prior[0]["revision"] if prior else "new"
+        return {"changed": len(vault.commit(self.db, [(name, body.encode(), rev)]))}
 
     def test_boundaries(self):
         self.update(
@@ -36,8 +39,7 @@ class TestMemory(unittest.TestCase):
         self.assertEqual(self.update("原因：前")["changed"], 0)
         self.update("原因：後")
         self.assertFalse(edges(self.db, "前"))
-        self.note.unlink()
-        indexer.sync(self.db, self.root, semantic=False)
+        vault.commit(self.db, [("知識/test.md", None, 2)])
         self.assertFalse(edges(self.db))
 
     def test_rollback(self):
@@ -51,9 +53,10 @@ class TestMemory(unittest.TestCase):
         (self.root / "知識/external.md").symlink_to(self.note)
         (self.root / "知識/資料").mkdir()
         (self.root / "知識/資料/test.md").write_text("原因：除外")
-        self.update("```\n原因：除外\n```\n原因：採用")
-        self.assertEqual(len(edges(self.db)), 1)
-        self.assertEqual(edges(self.db)[0]["line"], 4)
+        self.note.write_text("```\n原因：除外\n```\n原因：採用")
+        vault.migrate(self.db, self.root)
+        self.assertEqual(len(edges(self.db)), 2)
+        self.assertEqual(edges(self.db, "採用")[0]["line"], 4)
 
     def test_tasks(self):
         self.note = self.root / "プロジェクト/ダッシュボード.md"

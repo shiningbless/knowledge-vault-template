@@ -13,10 +13,13 @@ jobs:
         with:
           python-version: '3.13'
       - run: |
+          command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
           python -m venv .venv
           .venv/bin/python -m pip install -r requirements.txt
           .venv/bin/python -B -m unittest -v
           export VAULT_ROOT="$RUNNER_TEMP/vault"
           .venv/bin/python setup_vault.py --demo
           ./memory edges 展示会 --at 2025-03-31
+          ./memory grep '用紙|発注'
+          .venv/bin/python setup_vault.py --project 読書会
           ./memory check

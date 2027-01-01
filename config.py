@@ -8,7 +8,7 @@ ROOT = (
     .absolute()
 )
 STATE = Path(os.environ.get("VAULT_STATE", ROOT / ".memory")).expanduser().absolute()
-CACHE = STATE / "memory.sqlite"
+CACHE = STATE / "vault.sqlite"
 GROUPS = ("プロジェクト", "ノウハウ", "知識")
 
 
